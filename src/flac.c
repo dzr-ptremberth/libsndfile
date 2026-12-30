@@ -204,12 +204,41 @@ i2flac32_array (const int *src, int32_t *dest, int count)
 } /* i2flac32_array */
 #endif
 
+/*
+** Interleave n samples of each channel of the current FLAC frame into 'out'.
+** CONVERT is an expression of the input sample x. The loops only touch locals
+** so the compiler can keep them in registers, and stereo, the common case, has
+** a loop of its own.
+*/
+#define FLAC_INTERLEAVE(type, CONVERT) \
+	do \
+	{	type *out = (type*) pflac->ptr + pflac->pos ; \
+		if (channels == 2) \
+		{	const int32_t *left = buffer [0] + start, *right = buffer [1] + start ; \
+			for (i = 0 ; i < n ; i++) \
+			{	int32_t x = left [i] ; \
+				out [2 * i] = CONVERT ; \
+				x = right [i] ; \
+				out [2 * i + 1] = CONVERT ; \
+				} ; \
+			} \
+		else \
+		{	for (j = 0 ; j < channels ; j++) \
+			{	const int32_t *in = buffer [j] + start ; \
+				for (i = 0 ; i < n ; i++) \
+				{	int32_t x = in [i] ; \
+					out [i * channels + j] = CONVERT ; \
+					} ; \
+				} ; \
+			} ; \
+		} while (0)
+
 static sf_count_t
 flac_buffer_copy (SF_PRIVATE *psf)
 {	FLAC_PRIVATE* pflac = (FLAC_PRIVATE*) psf->codec_data ;
 	const FLAC__Frame *frame = pflac->frame ;
 	const int32_t* const *buffer = pflac->wbuffer ;
-	unsigned i = 0, j, offset, channels, len ;
+	unsigned i, j, n, start, bps, channels ;
 
 	if (psf->sf.channels != (int) frame->header.channels)
 	{	psf_log_printf (psf, "Error: FLAC frame changed from %d to %d channels\n"
@@ -252,113 +281,45 @@ flac_buffer_copy (SF_PRIVATE *psf)
 		return 0 ;
 		} ;
 
-	len = SF_MIN (pflac->len, frame->header.blocksize) ;
-
 	if (pflac->remain % channels != 0)
 	{	psf_log_printf (psf, "Error: pflac->remain %u    channels %u\n", pflac->remain, channels) ;
 		return 0 ;
 		} ;
 
+	/* Samples per channel to copy: what is left in the frame and in the caller's buffer. */
+	start = pflac->bufferpos ;
+	n = start < frame->header.blocksize ? frame->header.blocksize - start : 0 ;
+	n = SF_MIN (n, (pflac->len - pflac->pos) / channels) ;
+	n = SF_MIN (n, pflac->remain / channels) ;
+	bps = frame->header.bits_per_sample ;
+
 	switch (pflac->pcmtype)
 	{	case PFLAC_PCM_SHORT :
-			{	short *retpcm = (short*) pflac->ptr ;
-				int shift = 16 - frame->header.bits_per_sample ;
-				if (shift < 0)
-				{	shift = abs (shift) ;
-					for (i = 0 ; i < len && pflac->remain > 0 ; i++)
-					{	offset = pflac->pos + i * channels ;
-
-						if (pflac->bufferpos >= frame->header.blocksize)
-							break ;
-
-						if (offset + channels > pflac->len)
-							break ;
-
-						for (j = 0 ; j < channels ; j++)
-							retpcm [offset + j] = buffer [j][pflac->bufferpos] >> shift ;
-						pflac->remain -= channels ;
-						pflac->bufferpos ++ ;
-						}
-					}
-				else
-				{	for (i = 0 ; i < len && pflac->remain > 0 ; i++)
-					{	offset = pflac->pos + i * channels ;
-
-						if (pflac->bufferpos >= frame->header.blocksize)
-							break ;
-
-						if (offset + channels > pflac->len)
-							break ;
-
-						for (j = 0 ; j < channels ; j++)
-							retpcm [offset + j] = ((uint16_t) buffer [j][pflac->bufferpos]) << shift ;
-
-						pflac->remain -= channels ;
-						pflac->bufferpos ++ ;
-						} ;
-					} ;
+			if (bps > 16)
+			{	int shift = bps - 16 ;
+				FLAC_INTERLEAVE (short, x >> shift) ;
+				}
+			else
+			{	int shift = 16 - bps ;
+				FLAC_INTERLEAVE (short, ((uint16_t) x) << shift) ;
 				} ;
 			break ;
 
 		case PFLAC_PCM_INT :
-			{	int *retpcm = (int*) pflac->ptr ;
-				int shift = 32 - frame->header.bits_per_sample ;
-				for (i = 0 ; i < len && pflac->remain > 0 ; i++)
-				{	offset = pflac->pos + i * channels ;
-
-					if (pflac->bufferpos >= frame->header.blocksize)
-						break ;
-
-					if (offset + channels > pflac->len)
-						break ;
-
-					for (j = 0 ; j < channels ; j++)
-						retpcm [offset + j] = ((uint32_t) buffer [j][pflac->bufferpos]) << shift ;
-					pflac->remain -= channels ;
-					pflac->bufferpos++ ;
-					} ;
+			{	int shift = 32 - bps ;
+				FLAC_INTERLEAVE (int, ((uint32_t) x) << shift) ;
 				} ;
 			break ;
 
 		case PFLAC_PCM_FLOAT :
-			{	float *retpcm = (float*) pflac->ptr ;
-				float norm = (psf->norm_float == SF_TRUE) ? 1.0 / ((int64_t) 1 << (frame->header.bits_per_sample - 1)) : 1.0 ;
-
-				for (i = 0 ; i < len && pflac->remain > 0 ; i++)
-				{	offset = pflac->pos + i * channels ;
-
-					if (pflac->bufferpos >= frame->header.blocksize)
-						break ;
-
-					if (offset + channels > pflac->len)
-						break ;
-
-					for (j = 0 ; j < channels ; j++)
-						retpcm [offset + j] = buffer [j][pflac->bufferpos] * norm ;
-					pflac->remain -= channels ;
-					pflac->bufferpos++ ;
-					} ;
+			{	float norm = (psf->norm_float == SF_TRUE) ? 1.0 / ((int64_t) 1 << (bps - 1)) : 1.0 ;
+				FLAC_INTERLEAVE (float, x * norm) ;
 				} ;
 			break ;
 
 		case PFLAC_PCM_DOUBLE :
-			{	double *retpcm = (double*) pflac->ptr ;
-				double norm = (psf->norm_double == SF_TRUE) ? 1.0 / ((int64_t) 1 << (frame->header.bits_per_sample - 1)) : 1.0 ;
-
-				for (i = 0 ; i < len && pflac->remain > 0 ; i++)
-				{	offset = pflac->pos + i * channels ;
-
-					if (pflac->bufferpos >= frame->header.blocksize)
-						break ;
-
-					if (offset + channels > pflac->len)
-						break ;
-
-					for (j = 0 ; j < channels ; j++)
-						retpcm [offset + j] = buffer [j][pflac->bufferpos] * norm ;
-					pflac->remain -= channels ;
-					pflac->bufferpos++ ;
-					} ;
+			{	double norm = (psf->norm_double == SF_TRUE) ? 1.0 / ((int64_t) 1 << (bps - 1)) : 1.0 ;
+				FLAC_INTERLEAVE (double, x * norm) ;
 				} ;
 			break ;
 
@@ -366,10 +327,11 @@ flac_buffer_copy (SF_PRIVATE *psf)
 			return 0 ;
 		} ;
 
-	offset = i * channels ;
-	pflac->pos += i * channels ;
+	pflac->bufferpos += n ;
+	pflac->remain -= n * channels ;
+	pflac->pos += n * channels ;
 
-	return offset ;
+	return n * channels ;
 } /* flac_buffer_copy */
 
 
